@@ -30,6 +30,7 @@
 (define-constant MAX-BATCH-SIZE u50)
 (define-constant COOLDOWN-PERIOD u144) ;; 1 day
 (define-constant EMERGENCY-THRESHOLD u5) ;; Emergency votes needed
+(define-constant BASIS-POINTS u10000) ;; For percentage calculations
 
 ;; Protocol State Variables
 (define-data-var protocol-paused bool false)
@@ -120,11 +121,15 @@
         (default-to false (map-get? admin-permissions tx-sender))))
 
 (define-private (check-protocol-not-paused)
-    (asserts! (not (var-get protocol-paused)) ERR-PROTOCOL-PAUSED))
+    (begin
+        (asserts! (not (var-get protocol-paused)) ERR-PROTOCOL-PAUSED)
+        (ok true)))
 
 (define-private (check-cooldown (user principal))
     (let ((last-action (default-to u0 (map-get? user-cooldowns user))))
-        (asserts! (>= block-height (+ last-action COOLDOWN-PERIOD)) ERR-COOLDOWN-ACTIVE)))
+        (begin
+            (asserts! (>= block-height (+ last-action COOLDOWN-PERIOD)) ERR-COOLDOWN-ACTIVE)
+            (ok true))))
 
 (define-private (update-cooldown (user principal))
     (map-set user-cooldowns user block-height))
@@ -142,6 +147,39 @@
         (var-set event-counter (+ event-id u1))
         event-id))
 
+;; Helper Functions
+(define-private (calculate-user-yield (user principal) (blocks uint))
+    (let ((user-balance (default-to u0 (map-get? user-rhusd-balance user)))
+          (risk-tolerance (default-to u5 (map-get? user-risk-tolerance user))))
+        ;; Simple yield calculation: base yield * risk multiplier * time
+        (/ (* (* user-balance risk-tolerance) blocks) u1000000)))
+
+(define-private (apply-yield-boost (base-yield uint) (user principal))
+    (let ((boost-multiplier (var-get yield-boost-multiplier))
+          (veridge-balance (default-to u0 (map-get? user-veridge-balance user))))
+        ;; Apply boost based on veRidge holdings
+        (if (> veridge-balance u0)
+            (/ (* base-yield (+ boost-multiplier u2000)) BASIS-POINTS) ;; 20% boost for veRidge holders
+            (/ (* base-yield boost-multiplier) BASIS-POINTS))))
+
+(define-private (get-user-fee-rate (user principal))
+    (let ((institutional-data (map-get? institutional-users user)))
+        (match institutional-data
+            data (- PERFORMANCE-FEE (get fee-discount data))
+            PERFORMANCE-FEE)))
+
+(define-private (check-rebalance-needed)
+    (let ((last-rebalance (var-get last-rebalance-block)))
+        (if (>= (- block-height last-rebalance) u1440) ;; 10 days
+            (trigger-rebalance)
+            (ok true))))
+
+(define-private (trigger-rebalance)
+    (begin
+        (var-set last-rebalance-block block-height)
+        (log-event "rebalance-triggered" tx-sender u0 "automatic")
+        (ok true)))
+
 ;; Security Functions
 (define-private (initialize-security-params)
     (begin
@@ -153,7 +191,9 @@
 (define-private (check-security-limits (operation (string-ascii 32)) (amount uint))
     (let ((max-deposit (default-to u50000000 (map-get? security-parameters "max-single-deposit"))))
         (if (is-eq operation "deposit")
-            (asserts! (<= amount max-deposit) ERR-RISK-LIMIT-EXCEEDED)
+            (begin
+                (asserts! (<= amount max-deposit) ERR-RISK-LIMIT-EXCEEDED)
+                (ok true))
             (ok true))))
 
 ;; Admin Functions
@@ -263,9 +303,8 @@
         (log-event "deposit" tx-sender amount "rhusd-minted")
         
         ;; Trigger rebalancing if needed
-        (try! (check-rebalance-needed))
-        
-        (ok amount)))
+        (let ((rebalance-result (check-rebalance-needed)))
+            (ok amount))))
 
 (define-public (lock-rhyield-for-veridge (amount uint) (lock-duration uint))
     (begin
@@ -305,14 +344,113 @@
     (begin
         (try! (check-protocol-not-paused))
         
-        (let ((user-principal (default-to u0 (map-get? user-rhusd-balance tx-sender)))
+        (let ((user-balance (default-to u0 (map-get? user-rhusd-balance tx-sender)))
               (last-claim (default-to u0 (map-get? user-last-claim-block tx-sender)))
               (blocks-since-claim (- block-height last-claim))
               (base-yield (calculate-user-yield tx-sender blocks-since-claim))
               (boosted-yield (apply-yield-boost base-yield tx-sender)))
             
             (asserts! (> boosted-yield u0) ERR-INVALID-AMOUNT)
+            (asserts! (> user-balance u0) ERR-INSUFFICIENT-BALANCE)
             
             ;; Apply performance fee with institutional discount
             (let ((fee-rate (get-user-fee-rate tx-sender))
-                  (fee (/ (* boosted-yield fee-rate)
+                  (fee (/ (* boosted-yield fee-rate) BASIS-POINTS))
+                  (net-yield (- boosted-yield fee)))
+                
+                ;; Update user balances
+                (map-set user-rhyield-balance tx-sender 
+                    (+ (default-to u0 (map-get? user-rhyield-balance tx-sender)) net-yield))
+                (map-set user-yield-earned tx-sender 
+                    (+ (default-to u0 (map-get? user-yield-earned tx-sender)) net-yield))
+                (map-set user-last-claim-block tx-sender block-height)
+                
+                ;; Update protocol totals
+                (var-set total-rhyield-supply (+ (var-get total-rhyield-supply) net-yield))
+                (var-set total-fees-collected (+ (var-get total-fees-collected) fee))
+                (var-set insurance-fund-balance (+ (var-get insurance-fund-balance) (/ fee u2)))
+                
+                ;; Log event
+                (log-event "yield-claimed" tx-sender net-yield "rhyield-earned")
+                
+                (ok net-yield)))))
+
+(define-public (withdraw-rhusd (amount uint))
+    (begin
+        (try! (check-protocol-not-paused))
+        (try! (check-cooldown tx-sender))
+        (asserts! (> amount u0) ERR-INVALID-AMOUNT)
+        
+        (let ((user-balance (default-to u0 (map-get? user-rhusd-balance tx-sender))))
+            (asserts! (>= user-balance amount) ERR-INSUFFICIENT-BALANCE)
+            
+            ;; Update balances
+            (map-set user-rhusd-balance tx-sender (- user-balance amount))
+            (var-set total-rhusd-supply (- (var-get total-rhusd-supply) amount))
+            (update-cooldown tx-sender)
+            
+            ;; Log event
+            (log-event "withdraw" tx-sender amount "rhusd-burned")
+            
+            (ok amount))))
+
+(define-public (unlock-veridge)
+    (begin
+        (try! (check-protocol-not-paused))
+        
+        (let ((lock-data (map-get? user-lock-periods tx-sender)))
+            (match lock-data
+                data (begin
+                    (asserts! (<= (get unlock-block data) block-height) ERR-LOCK-PERIOD-INVALID)
+                    
+                    (let ((locked-amount (get amount data))
+                          (veridge-balance (default-to u0 (map-get? user-veridge-balance tx-sender))))
+                        
+                        ;; Return locked rhyield
+                        (map-set user-rhyield-balance tx-sender 
+                            (+ (default-to u0 (map-get? user-rhyield-balance tx-sender)) locked-amount))
+                        
+                        ;; Remove veridge tokens
+                        (map-set user-veridge-balance tx-sender u0)
+                        (map-delete user-lock-periods tx-sender)
+                        
+                        ;; Update totals
+                        (var-set total-rhyield-supply (+ (var-get total-rhyield-supply) locked-amount))
+                        (var-set total-veridge-supply (- (var-get total-veridge-supply) veridge-balance))
+                        
+                        ;; Log event
+                        (log-event "veridge-unlocked" tx-sender locked-amount "rhyield-returned")
+                        
+                        (ok locked-amount)))
+                ERR-INVALID-AMOUNT))))
+
+;; Read-only functions
+(define-read-only (get-user-balance (user principal))
+    {
+        rhusd: (default-to u0 (map-get? user-rhusd-balance user)),
+        rhyield: (default-to u0 (map-get? user-rhyield-balance user)),
+        veridge: (default-to u0 (map-get? user-veridge-balance user))
+    })
+
+(define-read-only (get-protocol-stats)
+    {
+        total-rhusd-supply: (var-get total-rhusd-supply),
+        total-rhyield-supply: (var-get total-rhyield-supply),
+        total-veridge-supply: (var-get total-veridge-supply),
+        insurance-fund: (var-get insurance-fund-balance),
+        fees-collected: (var-get total-fees-collected),
+        protocol-paused: (var-get protocol-paused)
+    })
+
+(define-read-only (get-user-yield-earned (user principal))
+    (default-to u0 (map-get? user-yield-earned user)))
+
+(define-read-only (get-protocol-info (protocol-id uint))
+    (map-get? supported-protocols protocol-id))
+
+(define-read-only (is-user-admin (user principal))
+    (or (is-eq user CONTRACT-OWNER) 
+        (default-to false (map-get? admin-permissions user))))
+
+;; Initialize contract
+(initialize-security-params)
